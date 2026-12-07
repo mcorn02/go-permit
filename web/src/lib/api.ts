@@ -168,3 +168,66 @@ export interface FilterOptions {
   date_range: { min: string; max: string };
   data_as_of: string;
 }
+
+// ---- Chat -------------------------------------------------------------------
+
+export interface ChatPlace {
+  query: string;
+  kind: "neighborhood" | "address" | "unresolved";
+  name: string | null;
+  bbox: BBox | null;
+  point: [number, number] | null;
+}
+
+export interface ChatGroup extends Metrics {
+  group: string | number;
+  n_stalled: number;
+  small_sample: boolean;
+}
+
+export type ChatSpec = Partial<Filters> & { intent: string; place: string | null; group_by: string | null };
+
+export interface ChatResponse {
+  answer: string;
+  filter_spec: ChatSpec | null;
+  stats: Stats | null;
+  groups: { group_by: string; rank_by: string; groups: ChatGroup[] } | null;
+  place: ChatPlace | null;
+  zone: { zone_code: string; zone_family: string; match: string } | null;
+  map_focus: BBox | null;
+  model_used: string | null;
+  fallback_used: boolean;
+  latency_ms: number;
+}
+
+export async function postJSON<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
+  const res = await fetch(`${API_URL}${path}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+    signal,
+  });
+  if (!res.ok) throw new ApiError(res.status, res.statusText);
+  return res.json() as Promise<T>;
+}
+
+/** Filters the chat asked for, on top of defaults (chat-only fields dropped). */
+export function specToFilters(spec: ChatSpec | null): Filters {
+  const out: Record<string, unknown> = { ...DEFAULT_FILTERS };
+  if (!spec) return out as unknown as Filters;
+  for (const key of Object.keys(DEFAULT_FILTERS)) {
+    const v = (spec as Record<string, unknown>)[key];
+    if (v !== undefined && v !== null) out[key] = v;
+  }
+  return out as unknown as Filters;
+}
+
+/** Only the non-default filters, as sent to the chat for refinements. */
+export function activeFilters(f: Filters): Partial<Filters> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(f)) {
+    const d = DEFAULT_FILTERS[k as keyof Filters];
+    if (JSON.stringify(v) !== JSON.stringify(d)) out[k] = v;
+  }
+  return out as Partial<Filters>;
+}
