@@ -1,0 +1,17 @@
+@import "tailwindcss";
+
+@theme inline {
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+}
+
+body {
+  background: #fff;
+  color: #171717;
+}
+
+/* MapLibre popups: let our React content control padding/width */
+.maplibregl-popup-content {
+  padding: 10px 12px;
+  border-radius: 8px;
+}
