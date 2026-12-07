@@ -5,17 +5,21 @@ fields -> zoning polygons -> spatial join -> aggregate views -> quality report.
 
 Run:  python pipeline/build.py   (or `make data`, which downloads first)
 """
+
+import argparse
 import sys
+from pathlib import Path
 
 import duckdb
 
-from sources import DB_PATH, RAW_DIR
+from pipeline.rollup import metrics, project_rollup
+from pipeline.sources import DB_PATH, RAW_DIR
 
 # ---------------------------------------------------------------------------
 # Tunable constants
 # ---------------------------------------------------------------------------
-STALLED_DAYS = 365          # not issued after this many days => stalled
-COHORT_START_YEAR = 2024    # approvals created before this are flagged pre-cohort
+STALLED_DAYS = 365  # not issued after this many days => stalled
+COHORT_START_YEAR = 2024  # approvals created before this are flagged pre-cohort
 SIMPLIFY_TOLERANCE = 0.00005  # degrees (~5 m) for display geometry
 
 # San Diego city bounding box used to validate coordinates
@@ -51,13 +55,13 @@ def sql_list(values: list[str]) -> str:
     return ", ".join("'" + v.replace("'", "''") + "'" for v in values)
 
 
-def load_raw(con: duckdb.DuckDBPyConnection) -> None:
+def load_raw(con: duckdb.DuckDBPyConnection, raw_dir: Path) -> None:
     con.execute(f"""
         CREATE OR REPLACE TABLE raw_approvals AS
         SELECT *,
                regexp_extract(filename, 'approvals_([a-z]+)_\\d{{4}}', 1) AS source_kind,
                regexp_extract(filename, '_(\\d{{4}})_datasd', 1)::INT     AS source_year
-        FROM read_csv('{RAW_DIR}/approvals_*_datasd.csv',
+        FROM read_csv('{raw_dir}/approvals_*_datasd.csv',
                       all_varchar = true, header = true, filename = true)
     """)
 
@@ -195,10 +199,11 @@ def build_permits(con: duckdb.DuckDBPyConnection) -> None:
             CASE WHEN _by_adu_count OR _by_jadu_count THEN 'high'
                  WHEN _by_bc_code AND _by_text THEN 'medium'
                  WHEN _by_bc_code OR _by_text THEN 'low' END AS adu_confidence,
-            CASE WHEN _by_adu_count OR _by_jadu_count THEN 'high'
-                 WHEN _by_bc_code AND _by_text THEN 'medium'
-                 WHEN _by_bc_code OR _by_text THEN 'low' END
-                IN ({sql_list(ADU_COUNTED_CONFIDENCE)}) AS is_adu,
+            coalesce(
+                CASE WHEN _by_adu_count OR _by_jadu_count THEN 'high'
+                     WHEN _by_bc_code AND _by_text THEN 'medium'
+                     WHEN _by_bc_code OR _by_text THEN 'low' END
+                IN ({sql_list(ADU_COUNTED_CONFIDENCE)}), false) AS is_adu,
             datediff('day', coalesce(project_create_date, approval_create_date), DATE '{as_of}') AS age_days,
             CASE
                 WHEN approval_issue_date IS NOT NULL THEN 'issued'
@@ -212,7 +217,7 @@ def build_permits(con: duckdb.DuckDBPyConnection) -> None:
     """)
 
 
-def build_zoning(con: duckdb.DuckDBPyConnection) -> None:
+def build_zoning(con: duckdb.DuckDBPyConnection, raw_dir: Path) -> None:
     con.execute(f"""
         CREATE OR REPLACE TABLE zoning AS
         SELECT OBJECTID AS zone_id,
@@ -222,7 +227,7 @@ def build_zoning(con: duckdb.DuckDBPyConnection) -> None:
                geom,
                ST_SimplifyPreserveTopology(geom, {SIMPLIFY_TOLERANCE}) AS geom_simple,
                ST_Area(geom) AS area_deg2
-        FROM ST_Read('{RAW_DIR}/Zoning_Base_SD.geojson')
+        FROM ST_Read('{raw_dir}/Zoning_Base_SD.geojson')
         WHERE geom IS NOT NULL
     """)
 
@@ -258,23 +263,28 @@ def join_zones(con: duckdb.DuckDBPyConnection) -> None:
 
 
 def build_aggregates(con: duckdb.DuckDBPyConnection) -> None:
-    """Aggregate views over the default cohort (approvals created 2024+)."""
-    metrics = """
-        count(*)                                                  AS n,
-        count(*) FILTER (WHERE is_adu)                            AS n_adu,
-        count(DISTINCT project_id) FILTER (WHERE is_adu)          AS n_adu_projects,
-        median(days_to_issue)                                     AS median_days_to_issue,
-        quantile_cont(days_to_issue, 0.75)                        AS p75_days_to_issue,
-        round(100 * avg((status_group = 'issued')::INT), 1)             AS pct_issued,
-        round(100 * avg((status_group = 'stalled_or_expired')::INT), 1) AS pct_stalled
-    """
-    for name, key in [("zone_code", "zone_code"), ("zone_family", "zone_family"),
-                      ("approval_type", "approval_type"), ("year", "create_year")]:
+    """Aggregate views over the default cohort (approvals created 2024+).
+    Columns prefixed appr_ count approvals; proj_ count projects (see rollup.py)."""
+    cohort = "(SELECT * FROM permits WHERE NOT pre_2024_cohort)"
+    for name, key in [
+        ("zone_code", "zone_code"),
+        ("zone_family", "zone_family"),
+        ("approval_type", "approval_type"),
+        ("year", "create_year"),
+    ]:
         con.execute(f"""
             CREATE OR REPLACE VIEW agg_by_{name} AS
-            SELECT {key}, {metrics}
-            FROM permits WHERE NOT pre_2024_cohort
-            GROUP BY {key} ORDER BY n DESC
+            WITH a AS (
+                SELECT {key}, {metrics("appr_")},
+                       count(*) FILTER (WHERE is_adu)                   AS n_adu_approvals,
+                       count(DISTINCT project_id) FILTER (WHERE is_adu) AS n_adu_projects
+                FROM {cohort} c GROUP BY {key}
+            ),
+            p AS (
+                SELECT {key}, {metrics("proj_")}
+                FROM ({project_rollup(cohort, (key,))}) r GROUP BY {key}
+            )
+            SELECT * FROM a JOIN p USING ({key}) ORDER BY appr_n DESC
         """)
 
 
@@ -284,62 +294,125 @@ def show(con, title: str, sql: str) -> None:
 
 
 def quality_report(con: duckdb.DuckDBPyConnection) -> None:
-    show(con, "Row counts", """
+    show(
+        con,
+        "Row counts",
+        """
         SELECT (SELECT count(*) FROM raw_approvals)                          AS raw_rows,
                (SELECT count(DISTINCT APPROVAL_ID) FROM raw_approvals)       AS unique_approvals,
                (SELECT count(*) FROM permits)                                AS permits_rows,
                (SELECT count(*) FROM permits WHERE NOT pre_2024_cohort)      AS cohort_2024plus,
                (SELECT count(*) FROM zoning)                                 AS zoning_polygons,
                (SELECT any_value(data_as_of) FROM permits)                   AS data_as_of
-    """)
-    show(con, "Null rates in permits (%)", """
-        SELECT """ + ", ".join(
-            f"round(100 * avg(({c} IS NULL)::INT), 1) AS {c}" for c in
-            ["project_create_date", "approval_issue_date", "geom", "zone_code",
-             "valuation", "processing_code", "approval_scope", "project_scope"]) + " FROM permits")
+    """,
+    )
+    show(
+        con,
+        "Null rates in permits (%)",
+        """
+        SELECT """
+        + ", ".join(
+            f"round(100 * avg(({c} IS NULL)::INT), 1) AS {c}"
+            for c in [
+                "project_create_date",
+                "approval_issue_date",
+                "geom",
+                "zone_code",
+                "valuation",
+                "processing_code",
+                "approval_scope",
+                "project_scope",
+            ]
+        )
+        + " FROM permits",
+    )
     show(con, "Coordinate status", "SELECT coord_status, count(*) n FROM permits GROUP BY 1 ORDER BY 2 DESC")
-    show(con, "ADU match reasons", """
+    show(
+        con,
+        "ADU match reasons",
+        """
         SELECT adu_confidence, is_adu, adu_match_reason, count(*) n FROM permits
-        WHERE adu_confidence IS NOT NULL GROUP BY ALL ORDER BY 1, 4 DESC""")
-    show(con, "ADU totals", """
+        WHERE adu_confidence IS NOT NULL GROUP BY ALL ORDER BY 1, 4 DESC""",
+    )
+    show(
+        con,
+        "ADU totals",
+        """
         SELECT count(*) FILTER (WHERE is_adu) adu_approvals,
                count(DISTINCT project_id) FILTER (WHERE is_adu) adu_projects,
                count(*) FILTER (WHERE is_adu AND NOT pre_2024_cohort) adu_approvals_2024plus
-        FROM permits""")
-    show(con, "Status groups (2024+ cohort)", """
+        FROM permits""",
+    )
+    show(
+        con,
+        "Status groups (2024+ cohort)",
+        """
         SELECT status_group, count(*) n, count(*) FILTER (WHERE is_adu) n_adu
-        FROM permits WHERE NOT pre_2024_cohort GROUP BY 1 ORDER BY 2 DESC""")
-    show(con, "Zone join", """
+        FROM permits WHERE NOT pre_2024_cohort GROUP BY 1 ORDER BY 2 DESC""",
+    )
+    show(
+        con,
+        "Zone join",
+        """
         SELECT coalesce(zone_join_method, CASE WHEN geom IS NULL THEN 'no_location' ELSE 'unjoined' END) method,
-               count(*) n FROM permits GROUP BY 1 ORDER BY 2 DESC""")
-    show(con, "Other flags", """
+               count(*) n FROM permits GROUP BY 1 ORDER BY 2 DESC""",
+    )
+    show(
+        con,
+        "Other flags",
+        """
         SELECT count(*) FILTER (WHERE issue_before_create) issue_before_create,
                count(*) FILTER (WHERE coalesce(adu_total,0) < 0 OR coalesce(jadu_total,0) < 0) negative_adu_counts
-        FROM permits""")
-    show(con, "Top 10 zones by ADU count (2024+ cohort, ADU approvals only)", """
-        SELECT zone_code, count(*) n_adu, count(DISTINCT project_id) n_adu_projects,
-               count(days_to_issue) n_issued,
-               median(days_to_issue) median_days_to_issue,
-               quantile_cont(days_to_issue, 0.75) p75_days_to_issue,
-               round(100 * avg((status_group = 'stalled_or_expired')::INT), 1) pct_stalled
-        FROM permits WHERE is_adu AND NOT pre_2024_cohort
-        GROUP BY 1 ORDER BY n_adu DESC LIMIT 10""")
+        FROM permits""",
+    )
+    adu = "(SELECT * FROM permits WHERE is_adu AND NOT pre_2024_cohort)"
+    show(
+        con,
+        "Top 10 zones by ADU projects (2024+ cohort) -- per project | per approval",
+        f"""
+        WITH p AS (SELECT zone_code, {metrics("p_")} FROM ({project_rollup(adu, ("zone_code",))}) r GROUP BY 1),
+             a AS (SELECT zone_code, {metrics("a_")} FROM {adu} x GROUP BY 1)
+        SELECT zone_code, p_n AS projects, p_median_days_to_issue AS proj_median_days,
+               p_p75_days_to_issue AS proj_p75_days, p_pct_issued AS proj_pct_issued,
+               p_pct_stalled AS proj_pct_stalled,
+               a_n AS approvals, a_median_days_to_issue AS appr_median_days, a_pct_stalled AS appr_pct_stalled
+        FROM p JOIN a USING (zone_code) ORDER BY projects DESC LIMIT 10""",
+    )
 
 
-def main() -> int:
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = DB_PATH.with_suffix(".building.duckdb")
+def build(raw_dir: Path = RAW_DIR, db_path: Path = DB_PATH, report: bool = True) -> None:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = db_path.with_suffix(".building.duckdb")
     tmp_path.unlink(missing_ok=True)
     con = duckdb.connect(str(tmp_path))
     con.execute("INSTALL spatial; LOAD spatial;")
-    for step in (load_raw, dedupe, build_permits, build_zoning, join_zones, build_aggregates):
-        print(f"-> {step.__name__}")
-        step(con)
-    quality_report(con)
+    steps = [
+        ("load_raw", lambda: load_raw(con, raw_dir)),
+        ("dedupe", lambda: dedupe(con)),
+        ("build_permits", lambda: build_permits(con)),
+        ("build_zoning", lambda: build_zoning(con, raw_dir)),
+        ("join_zones", lambda: join_zones(con)),
+        ("build_aggregates", lambda: build_aggregates(con)),
+    ]
+    for name, run in steps:
+        if report:
+            print(f"-> {name}")
+        run()
+    if report:
+        quality_report(con)
     con.execute("DROP TABLE raw_approvals")
     con.close()
-    tmp_path.replace(DB_PATH)  # swap in atomically so a running API never sees a half-built file
-    print(f"\nWrote {DB_PATH}")
+    tmp_path.replace(db_path)  # swap in atomically so a running API never sees a half-built file
+    if report:
+        print(f"\nWrote {db_path}")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--raw-dir", type=Path, default=RAW_DIR)
+    ap.add_argument("--db", type=Path, default=DB_PATH)
+    args = ap.parse_args()
+    build(args.raw_dir, args.db)
     return 0
 
 

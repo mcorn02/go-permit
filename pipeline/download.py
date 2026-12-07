@@ -2,12 +2,13 @@
 
 Skips files that already exist unless --refresh is passed.
 """
+
 import argparse
 import sys
 
 import httpx
 
-from sources import ALL_FILES, RAW_DIR
+from pipeline.sources import ALL_FILES, RAW_DIR
 
 
 def download(name: str, url: str, refresh: bool) -> None:

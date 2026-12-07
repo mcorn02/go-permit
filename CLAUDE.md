@@ -20,21 +20,31 @@ Claude owns this repo (`github.com/mcorn02/go-permit`) and maintains its version
 ## Commands
 
 ```bash
-make setup          # uv venv (.venv, Python 3.11) + pip install -r requirements.txt
+make setup          # uv venv (.venv, Python 3.11) + install requirements*.txt
 make data           # download raw files if missing, then build data/permits.duckdb (~20s)
 make data-refresh   # force re-download, then rebuild
+make api            # uvicorn api.main:app --reload on :8000 (needs data/permits.duckdb)
+make lint / fmt     # ruff check + format check / auto-fix
+make test           # pytest on the synthetic fixture (never touches data/)
+make check          # lint + test, i.e. what CI runs
+.venv/bin/python -m pytest tests/test_api.py::test_stats_counts_projects_once -q   # single test
 ```
 
-Scripts run from inside `pipeline/` (they import `sources` as a sibling module): `cd pipeline && ../.venv/bin/python build.py`.
+Everything runs from the repo root as packages (`python -m pipeline.build`, imports like `from pipeline.rollup import ...`). `pipeline.build.build(raw_dir, db_path)` builds from any raw dir. The tests use it to build a fixture DB. The API reads `PERMITS_DB` (default `data/permits.duckdb`).
 
 Ad-hoc inspection: `.venv/bin/python -c "import duckdb; c=duckdb.connect('data/permits.duckdb', read_only=True); c.execute('load spatial'); ..."`. There is no duckdb CLI installed.
 
-## Pipeline (`pipeline/`)
+## Architecture
 
-- `sources.py`: all URLs and paths. The download URLs came from the dataset pages (seshat.datasd.org for approvals, geo.sandag.org for zoning). Don't guess new ones; resolve them from https://data.sandiego.gov/datasets/development-permits/ and /gis-zoning/.
-- `build.py`: one linear script with tunable constants at the top (`STALLED_DAYS`, `COHORT_START_YEAR`, `ADU_ELIGIBLE_TYPES`, `ADU_COUNTED_CONFIDENCE`, `ZONE_NEAREST_MAX_DEG`, coordinate bbox). Steps: `load_raw` → `dedupe` → `build_permits` → `build_zoning` → `join_zones` → `build_aggregates` → `quality_report`. It builds into a temp file and atomically swaps it into `data/permits.duckdb`.
+- `pipeline/sources.py`: all URLs and paths. The download URLs came from the dataset pages (seshat.datasd.org for approvals, geo.sandag.org for zoning). Don't guess new ones; resolve them from https://data.sandiego.gov/datasets/development-permits/ and /gis-zoning/.
+- `pipeline/build.py`: linear script with tunable constants at the top (`STALLED_DAYS`, `COHORT_START_YEAR`, `ADU_ELIGIBLE_TYPES`, `ADU_COUNTED_CONFIDENCE`, `ZONE_NEAREST_MAX_DEG`, coordinate bbox). Steps: `load_raw` → `dedupe` → `build_permits` → `build_zoning` → `join_zones` → `build_aggregates` → `quality_report`. Builds into a temp file and atomically swaps it in. Outputs: `permits` (one row per approval), `zoning` (`geom` + `geom_simple`), and `agg_by_{zone_code,zone_family,approval_type,year}` (2024+ cohort; `appr_*` and `proj_*` columns).
+- `pipeline/rollup.py`: **single source of truth for stats SQL**, used by both the pipeline views and the API. `metrics()` gives the aggregate expressions; `project_rollup()` collapses filtered approvals to one row per project.
+- `api/filters.py`: the `PermitFilters` Pydantic model (query params for `/permits` and `/stats`, and the base for the chat `FilterSpec`). `where_clause()` turns it into parameterized SQL. It defaults to the 2024+ cohort (`include_pre_2024=false`) and rejects unknown params (`extra="forbid"` → 422).
+- `api/stats.py`: `compute_stats()` returns `approvals`, `projects`, `by_year` (both levels) and `small_sample` (projects < 20). `/zone-at` and (later) chat reuse it.
+- `api/main.py`: routes. `/permits` is capped at `MAX_PERMITS` (5000), returns `total` and `truncated`, and sends slim point properties. The popup fetches `/permits/{id}` for the full record. `/zone-at` mirrors the pipeline's join rule (contains, else nearest within ~50 m).
+- `tests/fixture_data.py`: a synthetic raw dataset (real 54-col header, two square zones). Each row pins one rule, and comments say which. Expected values in the tests are derived by hand from these rows.
 
-Output tables/views: `permits` (one row per approval), `zoning` (`geom` plus `geom_simple` for display), and `agg_by_{zone_code,zone_family,approval_type,year}` (2024+ cohort only).
+**Stats are always reported per approval AND per project.** One project can have dozens of ADU building permits, so approval counts overweight big projects. Project rollup: issued if any matching approval issued; else in_progress if any in progress; else stalled_or_expired. `days_to_issue` = time to the project's *first* issued approval. Prefer project numbers in UI and chat copy.
 
 ## Data facts that drive the design (verified against real files)
 
