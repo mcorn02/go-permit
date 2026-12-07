@@ -4,7 +4,7 @@ prompt in place once logs depend on it, so evals can tie outputs to prompts."""
 from pathlib import Path
 
 FILTER_PROMPT_VERSION = "filter_v1"
-ANSWER_PROMPT_VERSION = "answer_v1"
+ANSWER_PROMPT_VERSION = "answer_v2"
 
 _DIR = Path(__file__).parent
 

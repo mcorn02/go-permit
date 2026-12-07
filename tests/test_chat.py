@@ -93,7 +93,7 @@ def test_turn_runs_query_and_logs(con, make_service, tmp_path):
     (rec,) = read_log(tmp_path)
     assert rec["message"] == "how many ADUs?"
     assert rec["validation_ok"] is True
-    assert rec["prompt_versions"] == {"filter": "filter_v1", "answer": "answer_v1"}
+    assert rec["prompt_versions"] == {"filter": "filter_v1", "answer": "answer_v2"}
     assert rec["stats_summary"]["projects"]["n"] == 4
     assert rec["tokens"] == {"prompt": 200, "completion": 40}
     assert rec["answer"] == out["answer"]
@@ -197,3 +197,19 @@ def test_router_has_fallback_and_no_retries_on_auth_errors():
         PRIMARY: "anthropic/x",
         FALLBACK: "gemini/y",
     }
+
+
+def test_unverified_numbers_flags_made_up_figures():
+    from api.chat.service import unverified_numbers
+
+    ctx = {"totals": {"projects": {"n": 1099, "median_days_to_issue": 221.0, "pct_issued": 56.4}}, "y": "2025-01-01"}
+    assert unverified_numbers("1,099 projects, median 221 days, 56% issued in 2025", ctx) == []
+    assert unverified_numbers("468 projects with a median of 148 days", ctx) == [468.0, 148.0]
+    assert unverified_numbers("the 75th percentile was 221 days", ctx) == []
+
+
+def test_answer_context_separates_totals_from_creation_years(con, make_service):
+    svc, llm = make_service('{"is_adu": true}', "ok")
+    svc.handle(con, "ADUs")
+    ctx = llm.calls[1][1]["content"]
+    assert '"totals"' in ctx and '"by_creation_year"' in ctx and '"created_year"' in ctx

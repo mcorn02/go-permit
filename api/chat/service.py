@@ -5,6 +5,7 @@ phrases the numbers we computed. Every turn is appended to chat_logs/*.jsonl.
 """
 
 import json
+import re
 import threading
 import time
 from dataclasses import asdict
@@ -27,6 +28,36 @@ PARSE_FAILED_ANSWER = (
 )
 LLM_DOWN_ANSWER = "Sorry, the assistant is unavailable right now. The map and filters still work."
 POINT_BOX_DEG = 0.004  # ~400 m box to frame a geocoded address on the map
+
+
+def _numbers_in(obj) -> set[float]:
+    found: set[float] = set()
+    if isinstance(obj, bool) or obj is None:
+        return found
+    if isinstance(obj, int | float):
+        found |= {float(obj), float(round(obj)), float(round(obj, 1))}
+    elif isinstance(obj, str):
+        found |= {float(m.replace(",", "")) for m in re.findall(r"\d[\d,]*\.?\d*", obj)}
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            found |= _numbers_in(v)
+    elif isinstance(obj, list | tuple):
+        for v in obj:
+            found |= _numbers_in(v)
+    return found
+
+
+def unverified_numbers(answer: str, context: dict) -> list[float]:
+    """Numbers in the answer that appear nowhere in the context it was given.
+    Small integers (<= 31) are skipped: they are mostly dates or counts of things
+    named in the question. A cheap eval signal, logged rather than enforced."""
+    known = _numbers_in(context)
+    out = []
+    for m in re.findall(r"\d[\d,]*\.?\d*(?!\d|st|nd|rd|th)", answer):  # skip ordinals like 75th
+        n = float(m.replace(",", "").rstrip("."))
+        if n > 31 and n not in known:
+            out.append(n)
+    return out
 
 
 class ChatLogger:
@@ -185,14 +216,24 @@ class ChatService:
             "filters": filters.model_dump(exclude_defaults=True, exclude={"bbox"}),
             "place": asdict(place) if place else None,
             "zone": zone,
-            "stats": stats,
+            "totals": {
+                "projects": stats["projects"],
+                "approvals": stats["approvals"],
+                "small_sample": stats["small_sample"],
+            },
+            "by_creation_year": [
+                {"created_year": y["year"], "projects": y["projects"], "approvals": y["approvals"]}
+                for y in stats["by_year"]
+            ],
             "groups": groups,
+            "data_as_of": stats["data_as_of"],
             "scope_note": "Approvals created 2024 onward unless include_pre_2024 is set.",
         }
         try:
             answer = self._answer(message, context)
             response["answer"] = answer.text.strip()
             log["answer_call"] = _call_meta(answer)
+            log["unverified_numbers"] = unverified_numbers(response["answer"], context)
         except Exception as e:
             log["error"] = f"answer LLM failed: {type(e).__name__}: {e}"
             p = stats["projects"]

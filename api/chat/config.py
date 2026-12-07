@@ -18,9 +18,7 @@ load_dotenv(ROOT / ".env", override=False)  # real environment wins
 
 @dataclass(frozen=True)
 class ChatConfig:
-    primary_model: str = field(
-        default_factory=lambda: os.environ.get("CHAT_PRIMARY_MODEL", "anthropic/claude-haiku-5-5")
-    )
+    primary_model: str = field(default_factory=lambda: os.environ.get("CHAT_PRIMARY_MODEL", "openai/gpt-5.4-mini"))
     fallback_model: str = field(
         default_factory=lambda: os.environ.get("CHAT_FALLBACK_MODEL", "gemini/gemini-flash-latest")
     )
