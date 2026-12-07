@@ -2,6 +2,7 @@
 - https://data.sandiego.gov/datasets/development-permits/
 - https://data.sandiego.gov/datasets/gis-zoning/
 """
+
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
