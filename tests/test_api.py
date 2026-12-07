@@ -61,6 +61,8 @@ def test_permits_truncation(client, monkeypatch):
     monkeypatch.setattr(api.main, "MAX_PERMITS", 2)
     fc = client.get("/permits").json()
     assert len(fc["features"]) == 2 and fc["truncated"] is True and fc["total"] > 2
+    # Hash-ordered sample: identical across requests, so points don't reshuffle on every pan.
+    assert ids(client.get("/permits").json()) == ids(fc)
 
 
 def test_permits_validation(client):

@@ -1,7 +1,7 @@
 PY := .venv/bin/python
 API_PORT ?= 8000
 
-.PHONY: setup data data-refresh api web dev lint fmt test check web-check
+.PHONY: setup data data-refresh api web dev smoke lint fmt test check web-check
 
 setup:            ## create venv + install Python deps
 	uv venv .venv --python 3.11
@@ -23,13 +23,16 @@ web:              ## run the Next.js dev server on :3000
 dev:              ## API + web together (Ctrl-C stops both)
 	$(MAKE) -j2 api web
 
+smoke: ## live chat smoke test against a running API (uses real model keys)
+	$(PY) scripts/smoke_chat.py http://127.0.0.1:$(API_PORT)
+
 lint:             ## ruff lint + format check
 	$(PY) -m ruff check .
-	$(PY) -m ruff format --check pipeline api tests
+	$(PY) -m ruff format --check pipeline api tests scripts
 
 fmt:              ## auto-fix lint + format
 	$(PY) -m ruff check --fix .
-	$(PY) -m ruff format pipeline api tests
+	$(PY) -m ruff format pipeline api tests scripts
 
 test:             ## pytest against the synthetic fixture dataset (no downloads)
 	$(PY) -m pytest -q
