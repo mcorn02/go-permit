@@ -7,10 +7,12 @@ Run:  python pipeline/build.py   (or `make data`, which downloads first)
 """
 
 import argparse
+import re
 import sys
 from pathlib import Path
 
 import duckdb
+from duckdb.sqltypes import VARCHAR
 
 from pipeline.rollup import metrics, project_rollup
 from pipeline.sources import DB_PATH, RAW_DIR
@@ -44,7 +46,16 @@ DETACHED_TEXT_RE = r"(?i)\bdetached\b"
 # Confidence levels counted as ADU. 'low' = text-only or BC-code-only matches,
 # which audit as mostly false positives ("existing SDU and attached ADU").
 ADU_COUNTED_CONFIDENCE = ["high", "medium"]
-ZONE_NEAREST_MAX_DEG = 0.0005  # ~50 m: snap street-centerline points to nearest zone
+ZONE_NEAREST_MAX_DEG = 0.0005  # ~50 m: snap street-centerline points to nearest zone (also used for areas)
+
+# Named areas joined onto each permit: kind -> (raw file, name column).
+# Neighborhoods are the everyday names ("University City"); community planning
+# areas are the City's planning units ("University"). Both come from City data.
+AREA_SOURCES = {
+    "community": ("Community_Plan_SD.geojson", "CPNAME"),
+    "neighborhood": ("pd_neighborhoods_datasd.geojson", "name"),
+}
+AREA_NAME_FIXES = {"RESERVE AREA-Not a community plan": "Reserve Area", "NCFUA SUBAREA II": "NCFUA Subarea II"}
 
 # Approval statuses meaning the approval died without being issued.
 EXPIRED_STATUSES = ["Cancelled Application Expired", "Cancelled Utilization Not Met"]
@@ -232,12 +243,46 @@ def build_zoning(con: duckdb.DuckDBPyConnection, raw_dir: Path) -> None:
     """)
 
 
+def area_display_name(raw: str | None) -> str | None:
+    """'MID-CITY:CITY HEIGHTS' -> 'City Heights (Mid-City)', 'MT HOPE' -> 'Mt Hope'."""
+    if raw is None:
+        return None
+    raw = raw.strip()
+    if raw in AREA_NAME_FIXES:
+        return AREA_NAME_FIXES[raw]
+
+    def title(s: str) -> str:
+        return re.sub(r"[A-Za-z]+", lambda m: m.group(0).capitalize(), s.strip())
+
+    if ":" in raw:
+        parent, child = raw.split(":", 1)
+        return f"{title(child)} ({title(parent)})"
+    return title(raw)
+
+
+def build_areas(con: duckdb.DuckDBPyConnection, raw_dir: Path) -> None:
+    con.create_function("area_display_name", area_display_name, [VARCHAR], VARCHAR)
+    parts = [
+        # The files tag lon/lat differently (OGC:CRS84 vs EPSG:4326); drop the tag so they union.
+        f"SELECT '{kind}' AS kind, area_display_name({col}) AS name, geom::GEOMETRY AS geom "
+        f"FROM ST_Read('{raw_dir}/{file}')"
+        for kind, (file, col) in AREA_SOURCES.items()
+    ]
+    con.execute(f"""
+        CREATE OR REPLACE TABLE areas AS
+        SELECT kind, name, geom, ST_Area(geom) AS area_deg2
+        FROM ({" UNION ALL ".join(parts)})
+        WHERE geom IS NOT NULL AND name IS NOT NULL
+    """)
+    con.remove_function("area_display_name")
+
+
 def join_zones(con: duckdb.DuckDBPyConnection) -> None:
     # A point on a shared edge can hit two polygons; keep the smallest one.
     # Points geocoded to a street (right-of-way is unzoned) snap to the
     # nearest zone within ZONE_NEAREST_MAX_DEG. Port tidelands etc. stay null.
     con.execute(f"""
-        CREATE OR REPLACE TABLE permits AS
+        CREATE OR REPLACE TABLE permits_zoned AS
         WITH inside AS (
             SELECT p.approval_id, z.zone_code, z.zone_family, 'contains' AS zone_join_method
             FROM permits_nozone p
@@ -259,6 +304,32 @@ def join_zones(con: duckdb.DuckDBPyConnection) -> None:
         FROM permits_nozone p LEFT JOIN hits h USING (approval_id)
     """)
     con.execute("DROP TABLE permits_base; DROP TABLE permits_nozone; DROP TABLE approvals_dedup")
+
+
+def join_areas(con: duckdb.DuckDBPyConnection) -> None:
+    """Same rule as zones: containing area (smallest wins), else nearest within
+    ZONE_NEAREST_MAX_DEG. Adds `community` and `neighborhood` (NULL outside)."""
+    con.execute(f"""
+        CREATE OR REPLACE TABLE permits AS
+        WITH pts AS (SELECT approval_id, geom FROM permits_zoned WHERE geom IS NOT NULL),
+        inside AS (
+            SELECT p.approval_id, a.kind, a.name
+            FROM pts p JOIN areas a ON ST_Intersects(a.geom, p.geom)
+            QUALIFY row_number() OVER (PARTITION BY p.approval_id, a.kind ORDER BY a.area_deg2) = 1
+        ),
+        nearest AS (
+            SELECT p.approval_id, a.kind, a.name
+            FROM pts p JOIN areas a ON ST_DWithin(a.geom, p.geom, {ZONE_NEAREST_MAX_DEG})
+            WHERE NOT EXISTS (SELECT 1 FROM inside i WHERE i.approval_id = p.approval_id AND i.kind = a.kind)
+            QUALIFY row_number() OVER (PARTITION BY p.approval_id, a.kind ORDER BY ST_Distance(a.geom, p.geom)) = 1
+        ),
+        hits AS (SELECT * FROM inside UNION ALL SELECT * FROM nearest)
+        SELECT z.*, c.name AS community, n.name AS neighborhood
+        FROM permits_zoned z
+        LEFT JOIN hits c ON c.approval_id = z.approval_id AND c.kind = 'community'
+        LEFT JOIN hits n ON n.approval_id = z.approval_id AND n.kind = 'neighborhood'
+    """)
+    con.execute("DROP TABLE permits_zoned")
     con.execute("CREATE INDEX permits_id ON permits (approval_id)")
 
 
@@ -271,6 +342,8 @@ def build_aggregates(con: duckdb.DuckDBPyConnection) -> None:
         ("zone_family", "zone_family"),
         ("approval_type", "approval_type"),
         ("year", "create_year"),
+        ("community", "community"),
+        ("neighborhood", "neighborhood"),
     ]:
         con.execute(f"""
             CREATE OR REPLACE VIEW agg_by_{name} AS
@@ -378,6 +451,22 @@ def quality_report(con: duckdb.DuckDBPyConnection) -> None:
                a_n AS approvals, a_median_days_to_issue AS appr_median_days, a_pct_stalled AS appr_pct_stalled
         FROM p JOIN a USING (zone_code) ORDER BY projects DESC LIMIT 10""",
     )
+    show(
+        con,
+        "Area join (permits with a location)",
+        """
+        SELECT count(*) AS located,
+               count(neighborhood) AS with_neighborhood, count(community) AS with_community
+        FROM permits WHERE geom IS NOT NULL""",
+    )
+    show(
+        con,
+        "Top 10 neighborhoods by ADU projects (2024+ cohort, per project)",
+        f"""
+        SELECT neighborhood, any_value(community) AS community, {metrics()}
+        FROM ({project_rollup(adu, ("neighborhood", "community"))}) r
+        GROUP BY 1 ORDER BY n DESC LIMIT 10""",
+    )
 
 
 def build(raw_dir: Path = RAW_DIR, db_path: Path = DB_PATH, report: bool = True) -> None:
@@ -392,6 +481,8 @@ def build(raw_dir: Path = RAW_DIR, db_path: Path = DB_PATH, report: bool = True)
         ("build_permits", lambda: build_permits(con)),
         ("build_zoning", lambda: build_zoning(con, raw_dir)),
         ("join_zones", lambda: join_zones(con)),
+        ("build_areas", lambda: build_areas(con, raw_dir)),
+        ("join_areas", lambda: join_areas(con)),
         ("build_aggregates", lambda: build_aggregates(con)),
     ]
     for name, run in steps:

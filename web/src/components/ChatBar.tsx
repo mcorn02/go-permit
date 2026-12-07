@@ -2,7 +2,7 @@
 
 import { type FormEvent, useEffect, useRef, useState } from "react";
 
-import { activeFilters, type ChatResponse, type Filters, postJSON } from "@/lib/api";
+import { activeFilters, type ChatGroup, type ChatResponse, type Filters, postJSON } from "@/lib/api";
 import { chipsFor } from "@/lib/chips";
 import { fmtDays, fmtInt, fmtPct } from "@/lib/format";
 
@@ -25,6 +25,15 @@ const EXAMPLES = [
   "Which areas had the most stalled ADU projects?",
 ];
 
+/** Plain-English context under a group name: zone type + where, or the community. */
+function groupDetail(g: ChatGroup): string {
+  const parts: string[] = [];
+  if (g.zone_label) parts.push(g.zone_label);
+  if (g.top_neighborhoods?.length) parts.push(g.top_neighborhoods.slice(0, 2).join(", "));
+  if (g.community && g.community !== g.group) parts.push(g.community);
+  return parts.join(" · ");
+}
+
 function GroupsTable({ res }: { res: ChatResponse }) {
   if (!res.groups || res.groups.groups.length === 0) return null;
   return (
@@ -40,7 +49,10 @@ function GroupsTable({ res }: { res: ChatResponse }) {
       <tbody>
         {res.groups.groups.slice(0, 6).map((g) => (
           <tr key={String(g.group)} className={g.small_sample ? "text-gray-400" : ""}>
-            <td>{g.group}</td>
+            <td>
+              {g.group}
+              {groupDetail(g) && <div className="text-[10px] leading-tight text-gray-500">{groupDetail(g)}</div>}
+            </td>
             <td className="text-right">{fmtInt(g.n)}</td>
             <td className="text-right">{fmtDays(g.median_days_to_issue)}</td>
             <td className="text-right">

@@ -1,9 +1,12 @@
 """Aggregate stats for a filter set, per approval and per project."""
 
+import re
+
 import duckdb
 
 from api.db import rows
 from api.filters import PermitFilters, where_clause
+from api.locations import zone_label
 from pipeline.rollup import SMALL_SAMPLE, metrics, project_rollup
 
 
@@ -43,6 +46,8 @@ def compute_stats(cur: duckdb.DuckDBPyConnection, f: PermitFilters) -> dict:
 
 # Chat comparisons: per-project metrics for each group.
 GROUP_COLUMNS = {
+    "neighborhood": "neighborhood",
+    "community": "community",
     "zone_family": "zone_family",
     "zone_code": "zone_code",
     "year": "create_year",
@@ -81,4 +86,54 @@ def compute_grouped_stats(
     )
     for g in groups:
         g["small_sample"] = g["n"] < SMALL_SAMPLE
+    _describe_groups(cur, f, group_by, groups)
     return {"group_by": group_by, "rank_by": rank_by, "min_projects": min_n, "groups": [_clean(g) for g in groups]}
+
+
+def top_neighborhoods(cur: duckdb.DuckDBPyConnection, f: PermitFilters, k: int = 3) -> list[dict]:
+    """Neighborhoods with the most matching projects, so answers can say where."""
+    where, params = where_clause(f)
+    return rows(
+        cur,
+        f"""SELECT neighborhood AS name, any_value(community) AS community,
+                   count(DISTINCT project_id) AS projects
+            FROM permits {where} {"AND" if where else "WHERE"} neighborhood IS NOT NULL
+            GROUP BY 1 ORDER BY projects DESC, name LIMIT ?""",
+        [*params, k],
+    )
+
+
+def _describe_groups(cur: duckdb.DuckDBPyConnection, f: PermitFilters, group_by: str, groups: list[dict]) -> None:
+    """Make group rows readable: zones get a plain label and their top
+    neighborhoods; neighborhoods get their community planning area."""
+    if not groups:
+        return
+    keys = [g["group"] for g in groups]
+    marks = ", ".join("?" for _ in keys)
+    where, params = where_clause(f)
+    filtered = f"(SELECT * FROM permits {where})"
+    if group_by in ("zone_code", "zone_family"):
+        col = GROUP_COLUMNS[group_by]
+        recs = rows(
+            cur,
+            f"""SELECT {col} AS g, neighborhood AS name, count(DISTINCT project_id) AS projects
+                FROM {filtered} x WHERE neighborhood IS NOT NULL AND {col} IN ({marks})
+                GROUP BY 1, 2
+                QUALIFY row_number() OVER (PARTITION BY {col} ORDER BY count(DISTINCT project_id) DESC, name) <= 3
+                ORDER BY 1, 3 DESC""",
+            [*params, *keys],
+        )
+        for g in groups:
+            family = g["group"] if group_by == "zone_family" else re.match(r"[A-Z]*", str(g["group"])).group(0)
+            g["zone_label"] = zone_label(family)
+            g["top_neighborhoods"] = [r["name"] for r in recs if r["g"] == g["group"]]
+    elif group_by == "neighborhood":
+        recs = rows(
+            cur,
+            f"""SELECT neighborhood AS g, mode(community) AS community FROM permits
+                WHERE neighborhood IN ({marks}) GROUP BY 1""",
+            keys,
+        )
+        community = {r["g"]: r["community"] for r in recs}
+        for g in groups:
+            g["community"] = community.get(g["group"])

@@ -16,6 +16,12 @@ describe("chips", () => {
     expect(chips.find((c) => c.id === "dates")!.remove(f).date_from).toBeNull();
     expect(chips.find((c) => c.id === "is_adu")!.remove(f).is_adu).toBeNull();
   });
+
+  it("labels place chips by name", () => {
+    const f = { ...DEFAULT_FILTERS, neighborhood: ["North Park"], community: ["Clairemont Mesa"] };
+    expect(chipsFor(f).map((c) => c.label)).toEqual(["North Park", "Clairemont Mesa (community)"]);
+    expect(chipsFor(f)[0].remove(f).neighborhood).toEqual([]);
+  });
 });
 
 describe("chat spec <-> filters", () => {

@@ -70,9 +70,20 @@ def test_parse_spec_rejects_bad_output(text):
         parse_spec(text)
 
 
-def test_places_neighborhood_and_unresolved():
-    assert resolve_place("North Park", NullGeocoder()).kind == "neighborhood"
-    assert resolve_place("123 Nowhere Rd", NullGeocoder()).kind == "unresolved"
+def test_places_match_city_areas(con):
+    p = resolve_place(con, "university city", NullGeocoder())
+    assert (p.kind, p.areas) == ("neighborhood", ["University City"]) and len(p.bbox) == 4
+    assert resolve_place(con, "Mid-City", NullGeocoder()).areas == ["City Heights (Mid-City)"]  # partial match
+    assert resolve_place(con, "UTC", NullGeocoder()).areas == ["University City"]  # nickname
+    assert resolve_place(con, "123 Nowhere Rd", NullGeocoder()).kind == "unresolved"
+
+
+def test_neighborhood_place_filters_by_area(con, make_service):
+    svc, llm = make_service('{"is_adu": true, "place": "Teralta West"}', "ok")
+    out = svc.handle(con, "ADUs in Teralta West")
+    assert out["filter_spec"]["neighborhood"] == ["Teralta West"]
+    assert out["stats"]["projects"]["n"] == 2  # the RM-square ADU projects
+    assert '"matched_as": "neighborhood"' in llm.calls[1][1]["content"]
 
 
 # ---- full turns -----------------------------------------------------------------
@@ -93,7 +104,7 @@ def test_turn_runs_query_and_logs(con, make_service, tmp_path):
     (rec,) = read_log(tmp_path)
     assert rec["message"] == "how many ADUs?"
     assert rec["validation_ok"] is True
-    assert rec["prompt_versions"] == {"filter": "filter_v1", "answer": "answer_v2"}
+    assert rec["prompt_versions"] == {"filter": "filter_v2", "answer": "answer_v3"}
     assert rec["stats_summary"]["projects"]["n"] == 4
     assert rec["tokens"] == {"prompt": 200, "completion": 40}
     assert rec["answer"] == out["answer"]
@@ -134,6 +145,8 @@ def test_address_resolves_to_zone(con, make_service):
     svc, _ = make_service('{"intent": "explain_zone", "place": "1 Test St"}', "It's RS-1-7.")
     out = svc.handle(con, "what zone is 1 Test St in?")
     assert out["zone"]["zone_code"] == "RS-1-7"
+    assert out["zone"]["zone_label"] == "single-family residential"
+    assert (out["zone"]["neighborhood"], out["zone"]["community"]) == ("University City", "University")
     assert out["filter_spec"]["zone_code"] == ["RS-1-7"]
     assert out["place"]["kind"] == "address" and len(out["map_focus"]) == 4
 
@@ -213,3 +226,38 @@ def test_answer_context_separates_totals_from_creation_years(con, make_service):
     svc.handle(con, "ADUs")
     ctx = llm.calls[1][1]["content"]
     assert '"totals"' in ctx and '"by_creation_year"' in ctx and '"created_year"' in ctx
+
+
+def test_issue_date_questions_count_older_projects(con, make_service):
+    svc, llm = make_service(
+        '{"is_adu": true, "status_group": ["issued"], "date_field": "approval_issue_date",'
+        ' "date_from": "2025-01-01", "date_to": "2025-12-31"}',
+        "ok",
+    )
+    out = svc.handle(con, "ADUs issued in 2025")
+    assert out["filter_spec"]["include_pre_2024"] is True
+    ctx = json.loads(llm.calls[1][1]["content"].split("Results:\n", 1)[1])
+    assert ctx["scope"].startswith("Every project with a permit issued in the date range")
+
+
+def test_status_filter_drops_meaningless_shares(con, make_service):
+    svc, llm = make_service('{"is_adu": true, "status_group": ["stalled_or_expired"]}', "ok")
+    svc.handle(con, "stalled ADUs")
+    ctx = json.loads(llm.calls[1][1]["content"].split("Results:\n", 1)[1])
+    assert "pct_stalled" not in ctx["totals"]["projects"] and "pct_issued" not in ctx["totals"]["projects"]
+    assert "status_note" in ctx
+    assert ctx["top_neighborhoods"][0]["name"] in {"University City", "Teralta West"}
+
+
+def test_zone_groups_name_their_neighborhoods(con, make_service):
+    svc, _ = make_service('{"is_adu": true, "group_by": "zone_code"}', "ok")
+    groups = {g["group"]: g for g in svc.handle(con, "ADUs by zone")["groups"]["groups"]}
+    assert groups["RS-1-7"]["zone_label"] == "single-family residential"
+    assert groups["RS-1-7"]["top_neighborhoods"] == ["University City"]
+
+
+def test_neighborhood_groups_carry_community(con, make_service):
+    svc, _ = make_service('{"is_adu": true, "group_by": "neighborhood", "rank_by": "n_stalled"}', "ok")
+    groups = {g["group"]: g for g in svc.handle(con, "where are stalled ADUs")["groups"]["groups"]}
+    assert groups["Teralta West"]["community"] == "City Heights (Mid-City)"
+    assert groups["University City"]["n_stalled"] == 1  # PRJ-2

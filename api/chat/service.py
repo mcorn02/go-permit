@@ -18,8 +18,8 @@ from api.chat.llm import LLMClient, LLMResult
 from api.chat.places import Geocoder, Place, resolve_place
 from api.chat.prompts import ANSWER_PROMPT_VERSION, FILTER_PROMPT_VERSION, load
 from api.chat.spec import FilterSpec, SpecParseError, parse_spec
-from api.stats import compute_grouped_stats, compute_stats
-from api.zones import find_zone
+from api.locations import find_areas, find_zone
+from api.stats import compute_grouped_stats, compute_stats, top_neighborhoods
 from pipeline.rollup import SMALL_SAMPLE
 
 PARSE_FAILED_ANSWER = (
@@ -58,6 +58,53 @@ def unverified_numbers(answer: str, context: dict) -> list[float]:
         if n > 31 and n not in known:
             out.append(n)
     return out
+
+
+def _scope_text(f) -> str:
+    if f.include_pre_2024 and f.date_field == "approval_issue_date" and (f.date_from or f.date_to):
+        return "Every project with a permit issued in the date range, no matter when the project was created."
+    if f.include_pre_2024:
+        return "All projects in the data, including ones created before 2024."
+    return "Only projects created in 2024 or later (the app's default scope)."
+
+
+_SHARE_KEYS = ("pct_issued", "pct_stalled")
+
+
+def _without_shares(d: dict) -> dict:
+    return {k: v for k, v in d.items() if k not in _SHARE_KEYS}
+
+
+def build_answer_context(cur, spec, filters, place, zone, stats, groups) -> dict:
+    """Everything the answer model may use, shaped so it is hard to misread."""
+    status_filtered = bool(filters.status_group)
+    shares = _without_shares if status_filtered else (lambda d: d)
+    context: dict = {
+        "intent": spec.intent,
+        "filters": filters.model_dump(exclude_defaults=True, exclude={"bbox", "include_pre_2024"}),
+        "scope": _scope_text(filters),
+        "totals": {
+            "projects": shares(stats["projects"]),
+            "approvals": shares(stats["approvals"]),
+            "small_sample": stats["small_sample"],
+        },
+        "by_creation_year": [{"created_year": y["year"], "projects": shares(y["projects"])} for y in stats["by_year"]],
+        "data_as_of": stats["data_as_of"],
+    }
+    if status_filtered:
+        context["status_note"] = (
+            f"Every match already has status {', '.join(filters.status_group)}, so issued/stalled shares "
+            "are left out: they would be 100% or 0% by definition."
+        )
+    if place:
+        context["place"] = {"asked": place.query, "matched_as": place.kind, "name": place.name}
+    if zone:
+        context["location"] = zone  # zone code + plain label + neighborhood + community
+    if groups:
+        context["groups"] = {**groups, "groups": [shares(g) for g in groups["groups"]]}
+    if not place and stats["projects"]["n"]:
+        context["top_neighborhoods"] = top_neighborhoods(cur, filters)
+    return context
 
 
 class ChatLogger:
@@ -145,9 +192,12 @@ class ChatService:
         """Returns (place, zone, map_focus_bbox) and narrows the spec's filters."""
         if not spec.place:
             return None, None, None
-        place = resolve_place(spec.place, self.geocoder)
+        place = resolve_place(cur, spec.place, self.geocoder)
         if place.kind == "neighborhood":
-            spec.bbox = ",".join(str(v) for v in place.bbox)
+            spec.neighborhood = place.areas
+            return place, None, list(place.bbox)
+        if place.kind == "community":
+            spec.community = place.areas
             return place, None, list(place.bbox)
         if place.kind == "address":
             lng, lat = place.point
@@ -155,6 +205,7 @@ class ChatService:
             zone = find_zone(cur, lng, lat)
             if zone:  # an address means "permits in this zone", not "permits on this lot"
                 spec.zone_code = [zone["zone_code"]]
+                zone = {**zone, **find_areas(cur, lng, lat)}
             return place, zone, focus
         return place, None, None
 
@@ -207,28 +258,13 @@ class ChatService:
             return self._finish(response, log, t0)
 
         place, zone, focus = self._apply_place(cur, spec)
+        if spec.date_field == "approval_issue_date" and (spec.date_from or spec.date_to):
+            # "Issued in 2025" means every project issued then, not only those created since 2024.
+            spec.include_pre_2024 = True
         filters = spec.filters()
         stats = compute_stats(cur, filters)
         groups = compute_grouped_stats(cur, filters, spec.group_by, spec.rank_by) if spec.group_by else None
-
-        context = {
-            "intent": spec.intent,
-            "filters": filters.model_dump(exclude_defaults=True, exclude={"bbox"}),
-            "place": asdict(place) if place else None,
-            "zone": zone,
-            "totals": {
-                "projects": stats["projects"],
-                "approvals": stats["approvals"],
-                "small_sample": stats["small_sample"],
-            },
-            "by_creation_year": [
-                {"created_year": y["year"], "projects": y["projects"], "approvals": y["approvals"]}
-                for y in stats["by_year"]
-            ],
-            "groups": groups,
-            "data_as_of": stats["data_as_of"],
-            "scope_note": "Approvals created 2024 onward unless include_pre_2024 is set.",
-        }
+        context = build_answer_context(cur, spec, filters, place, zone, stats, groups)
         try:
             answer = self._answer(message, context)
             response["answer"] = answer.text.strip()

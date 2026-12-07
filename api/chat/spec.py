@@ -9,7 +9,9 @@ from pydantic import ValidationError
 from api.filters import PermitFilters
 
 Intent = Literal["show_on_map", "compare", "explain_zone", "out_of_scope"]
-GroupBy = Literal["zone_family", "zone_code", "year", "approval_type", "processing_code", "project_kind"]
+GroupBy = Literal[
+    "neighborhood", "community", "zone_family", "zone_code", "year", "approval_type", "processing_code", "project_kind"
+]
 RankBy = Literal["n", "n_stalled", "pct_stalled", "median_days_to_issue"]
 
 

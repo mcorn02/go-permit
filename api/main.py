@@ -14,8 +14,8 @@ from api.chat.places import make_geocoder
 from api.chat.service import ChatLogger, ChatService
 from api.db import get_cursor, rows
 from api.filters import PermitFilters, where_clause
+from api.locations import find_areas, find_zone
 from api.stats import compute_stats
-from api.zones import find_zone
 
 MAX_PERMITS = 5000
 
@@ -124,6 +124,7 @@ def zone_at(
         raise HTTPException(404, "no zoning at this location (outside City zoning, e.g. Port tidelands)")
     return {
         **zone,
+        **find_areas(cur, lng, lat),
         "stats": compute_stats(cur, PermitFilters(zone_code=[zone["zone_code"]])),
         "adu_stats": compute_stats(cur, PermitFilters(zone_code=[zone["zone_code"]], is_adu=True)),
     }
@@ -154,6 +155,8 @@ def filter_options(cur: Cursor) -> dict:
         "status_group": ["issued", "in_progress", "stalled_or_expired"],
         "zone_family": distinct("zone_family"),
         "zone_code": sorted(distinct("zone_code")),
+        "neighborhood": sorted(distinct("neighborhood")),
+        "community": sorted(distinct("community")),
         "date_fields": ["approval_create_date", "approval_issue_date", "project_create_date"],
         "date_range": {"min": lo, "max": hi},
         "data_as_of": as_of,

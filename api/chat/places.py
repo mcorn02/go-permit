@@ -1,7 +1,7 @@
-"""Turn a place string into an area (bbox) or a point.
+"""Turn a place string into City areas or a point.
 
-1. Known neighborhood/community names -> approximate bounding boxes (small
-   lookup table; replace with community-plan polygons later).
+1. Neighborhood / community planning area names (and a few nicknames) are
+   matched against the City's boundary polygons (`areas` table).
 2. Otherwise treat it as an address and geocode it through a swappable
    `Geocoder` (default: OpenStreetMap Nominatim, free, 1 request/second).
 """
@@ -9,46 +9,23 @@
 import re
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
+import duckdb
 import httpx
 
-# minLng, minLat, maxLng, maxLat; rough boxes, good enough to frame the map.
-NEIGHBORHOODS: dict[str, tuple[float, float, float, float]] = {
-    "downtown": (-117.175, 32.705, -117.145, 32.728),
-    "north park": (-117.145, 32.735, -117.115, 32.765),
-    "hillcrest": (-117.175, 32.740, -117.150, 32.760),
-    "mission hills": (-117.190, 32.745, -117.170, 32.760),
-    "university heights": (-117.155, 32.750, -117.130, 32.765),
-    "normal heights": (-117.125, 32.755, -117.100, 32.770),
-    "kensington": (-117.110, 32.755, -117.075, 32.775),
-    "city heights": (-117.115, 32.730, -117.075, 32.765),
-    "golden hill": (-117.145, 32.708, -117.125, 32.725),
-    "barrio logan": (-117.150, 32.690, -117.130, 32.705),
-    "southeastern san diego": (-117.125, 32.680, -117.060, 32.725),
-    "encanto": (-117.090, 32.695, -117.040, 32.725),
-    "college area": (-117.085, 32.755, -117.040, 32.785),
-    "mission valley": (-117.190, 32.755, -117.100, 32.785),
-    "linda vista": (-117.190, 32.765, -117.150, 32.800),
-    "clairemont": (-117.215, 32.795, -117.160, 32.855),
-    "pacific beach": (-117.260, 32.785, -117.220, 32.815),
-    "mission beach": (-117.260, 32.765, -117.245, 32.795),
-    "ocean beach": (-117.260, 32.735, -117.235, 32.760),
-    "point loma": (-117.255, 32.680, -117.205, 32.760),
-    "la jolla": (-117.285, 32.795, -117.230, 32.880),
-    "mira mesa": (-117.175, 32.895, -117.110, 32.935),
-    "rancho bernardo": (-117.100, 33.000, -117.040, 33.060),
-    "san ysidro": (-117.060, 32.540, -117.020, 32.570),
-}
+from api.locations import match_area
+
 CITY_BBOX = (-117.33, 32.52, -116.90, 33.12)
 
 
 @dataclass
 class Place:
     query: str
-    kind: str  # "neighborhood" | "address" | "unresolved"
-    name: str | None = None
+    kind: str  # "neighborhood" | "community" | "address" | "unresolved"
+    name: str | None = None  # display name (area names joined, or the geocoder's label)
+    areas: list[str] = field(default_factory=list)  # matched area names, for filtering
     bbox: tuple[float, float, float, float] | None = None
     point: tuple[float, float] | None = None  # (lng, lat)
 
@@ -114,15 +91,16 @@ def make_geocoder(kind: str) -> Geocoder:
     return NominatimGeocoder() if kind == "nominatim" else NullGeocoder()
 
 
-def _norm(s: str) -> str:
-    return re.sub(r"[^a-z ]", "", s.lower()).strip()
-
-
-def resolve_place(query: str, geocoder: Geocoder) -> Place:
-    norm = _norm(query)
-    for name, bbox in NEIGHBORHOODS.items():
-        if norm == name or norm.startswith(name) or name in norm.split(",")[0]:
-            return Place(query=query, kind="neighborhood", name=name.title(), bbox=bbox)
+def resolve_place(cur: duckdb.DuckDBPyConnection, query: str, geocoder: Geocoder) -> Place:
+    area = match_area(cur, query)
+    if area:
+        return Place(
+            query=query,
+            kind=area["kind"],
+            name=", ".join(area["names"]),
+            areas=area["names"],
+            bbox=tuple(area["bbox"]),
+        )
     hit = geocoder.geocode(query)
     if hit:
         lng, lat, label = hit

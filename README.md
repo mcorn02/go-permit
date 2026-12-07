@@ -3,7 +3,7 @@
 See what actually happened with past City of San Diego permits (ADUs first):
 a map with filters and a chat bar, all built on the City's open data.
 
-- **Data:** [Approvals for development projects](https://data.sandiego.gov/datasets/development-permits/) (2024–2026) and [City zoning](https://data.sandiego.gov/datasets/gis-zoning/)
+- **Data:** [Approvals for development projects](https://data.sandiego.gov/datasets/development-permits/) (2024–2026) [City zoning](https://data.sandiego.gov/datasets/gis-zoning/), [community planning areas](https://data.sandiego.gov/datasets/gis-community-planning-districts/) and [neighborhoods](https://data.sandiego.gov/datasets/gis-police-neighborhoods/)
 - **Stack:** Python pipeline + DuckDB (spatial) → FastAPI → Next.js + MapLibre. Chat goes through LiteLLM (Claude Haiku primary, Gemini Flash fallback).
 
 > Informational only. Based on historical City data, not official permitting guidance.

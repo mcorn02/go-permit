@@ -151,6 +151,42 @@ export default function FilterPanel({ filters: f, options, onChange }: Props) {
         </Check>
       </Section>
 
+      <Section title={`Neighborhood${f.neighborhood.length ? ` (${f.neighborhood.length})` : ""}`}>
+        <select
+          aria-label="Add neighborhood"
+          className="w-full rounded border border-gray-300 px-1.5 py-1 text-xs"
+          value=""
+          onChange={(e) => e.target.value && set({ neighborhood: [...f.neighborhood, e.target.value] })}
+        >
+          <option value="">{f.neighborhood.length ? "Add another neighborhood…" : "All neighborhoods"}</option>
+          {(options?.neighborhood ?? [])
+            .filter((n) => !f.neighborhood.includes(n))
+            .map((n) => (
+              <option key={n} value={n}>
+                {n}
+              </option>
+            ))}
+        </select>
+        {f.neighborhood.length + f.community.length > 0 && (
+          <div className="flex flex-wrap gap-1">
+            {[
+              ...f.neighborhood.map((n) => ({ key: "neighborhood" as const, v: n, label: n })),
+              ...f.community.map((n) => ({ key: "community" as const, v: n, label: `${n} (community)` })),
+            ].map(({ key, v, label }) => (
+              <button
+                key={`${key}:${v}`}
+                type="button"
+                onClick={() => set({ [key]: f[key].filter((x) => x !== v) })}
+                className="rounded border border-gray-800 bg-gray-800 px-1.5 py-0.5 text-xs text-white"
+                aria-label={`Remove ${label}`}
+              >
+                {label} ×
+              </button>
+            ))}
+          </div>
+        )}
+      </Section>
+
       <Section title={`Zone family${f.zone_family.length ? ` (${f.zone_family.length})` : ""}`}>
         <div className="flex max-h-40 flex-wrap gap-1 overflow-y-auto">
           {families.map((fam) => {

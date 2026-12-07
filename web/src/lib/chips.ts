@@ -8,7 +8,15 @@ export interface Chip {
   remove: (f: Filters) => Filters;
 }
 
-type ListKey = "status_group" | "zone_family" | "zone_code" | "approval_type" | "processing_code" | "project_kind";
+type ListKey =
+  | "status_group"
+  | "neighborhood"
+  | "community"
+  | "zone_family"
+  | "zone_code"
+  | "approval_type"
+  | "processing_code"
+  | "project_kind";
 
 const DATE_LABEL: Record<Filters["date_field"], string> = {
   approval_create_date: "Created",
@@ -34,6 +42,8 @@ export function chipsFor(f: Filters): Chip[] {
     chips.push({ id: "detached", label: "Mentions detached", remove: (c) => ({ ...c, detached: null }) });
   }
   chips.push(...listChips(f, "status_group", (v) => STATUS_LABELS[v as keyof typeof STATUS_LABELS] ?? v));
+  chips.push(...listChips(f, "neighborhood", (v) => v));
+  chips.push(...listChips(f, "community", (v) => `${v} (community)`));
   chips.push(...listChips(f, "zone_family", (v) => `Zone ${v}`));
   chips.push(...listChips(f, "zone_code", (v) => v));
   chips.push(...listChips(f, "approval_type", (v) => v));
