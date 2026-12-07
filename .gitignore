@@ -1,0 +1,12 @@
+/data/
+.env
+.venv/
+__pycache__/
+node_modules/
+.next/
+*.duckdb
+*.duckdb.wal
+chat_logs/
+*.jsonl
+/*.csv
+/*.geojson

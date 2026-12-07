@@ -1,0 +1,59 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What this is
+
+San Diego Permit Map MVP: a map + filters + chat over City of San Diego open data (development permit approvals 2024–2026 + base zoning), focused on ADUs. Local only, no auth/deploy.
+
+Stack: `pipeline/` (Python + DuckDB spatial) → `data/permits.duckdb` → `api/` (FastAPI, opens DuckDB read-only) → `web/` (Next.js App Router + MapLibre + Tailwind). Chat goes through LiteLLM `Router` (Claude Haiku primary, Gemini Flash fallback; models/keys from env). The LLM only turns questions into a Pydantic `FilterSpec`; answers are written from query results, never from model memory. `api/` and `web/` are not built yet. The build order is data → pipeline → API → map → chat → smoke test, and the user wants to review each step before the next.
+
+## Version control, CI and checkpoints (applies to the main agent AND every subagent)
+
+Claude owns this repo (`github.com/mcorn02/go-permit`) and maintains its version control, CI and tests the way an owner would.
+
+- **Commit at every checkpoint.** A checkpoint is: a build-order step finished, a pipeline/schema change verified, an endpoint or feature working with tests passing, or any point where you'd stop to show the user. Don't let verified work sit uncommitted. Subagents commit their own verified work before reporting back. Small, focused commits with messages that explain *why*.
+- **Branching:** `main` is always green. Work on a branch per step or feature (`step-3-api`, `feat/...`, `fix/...`), push it, and open a PR with `gh pr create`. CI must pass before merge. Merge only when the user says so.
+- **Before every commit:** `make lint test` passes. Never commit `data/`, `.env`, `*.duckdb`, chat logs, or the user's root-level CSV/GeoJSON downloads. Check `git status` first.
+- **CI** (`.github/workflows/ci.yml`) runs ruff + pytest against a tiny synthetic fixture dataset; it never downloads real data. When you add a component (web, chat), extend CI in the same PR. When you change pipeline rules, add or adjust a fixture row and a test that pins the behavior.
+
+## Commands
+
+```bash
+make setup          # uv venv (.venv, Python 3.11) + pip install -r requirements.txt
+make data           # download raw files if missing, then build data/permits.duckdb (~20s)
+make data-refresh   # force re-download, then rebuild
+```
+
+Scripts run from inside `pipeline/` (they import `sources` as a sibling module): `cd pipeline && ../.venv/bin/python build.py`.
+
+Ad-hoc inspection: `.venv/bin/python -c "import duckdb; c=duckdb.connect('data/permits.duckdb', read_only=True); c.execute('load spatial'); ..."`. There is no duckdb CLI installed.
+
+## Pipeline (`pipeline/`)
+
+- `sources.py`: all URLs and paths. The download URLs came from the dataset pages (seshat.datasd.org for approvals, geo.sandag.org for zoning). Don't guess new ones; resolve them from https://data.sandiego.gov/datasets/development-permits/ and /gis-zoning/.
+- `build.py`: one linear script with tunable constants at the top (`STALLED_DAYS`, `COHORT_START_YEAR`, `ADU_ELIGIBLE_TYPES`, `ADU_COUNTED_CONFIDENCE`, `ZONE_NEAREST_MAX_DEG`, coordinate bbox). Steps: `load_raw` → `dedupe` → `build_permits` → `build_zoning` → `join_zones` → `build_aggregates` → `quality_report`. It builds into a temp file and atomically swaps it into `data/permits.duckdb`.
+
+Output tables/views: `permits` (one row per approval), `zoning` (`geom` plus `geom_simple` for display), and `agg_by_{zone_code,zone_family,approval_type,year}` (2024+ cohort only).
+
+## Data facts that drive the design (verified against real files)
+
+- CSV headers are UPPER_SNAKE and differ from the published dictionary (which belongs to a different "set2" dataset). Build from real headers. All 9 approval CSVs share one 54-column header.
+- **Files are snapshots taken at different times.** The same `APPROVAL_ID` can appear in several created/issued/closed files with different status/dates, and occasionally twice in one file with `PROJECT_ID` null in one copy. Dedup order: non-null project → latest close date → latest expire date → closed > issued > created → newer file year. The 2024 files stopped updating in May 2026.
+- About 52% of raw approvals have no project (traffic control, no-plan MEP, solar SB 379, noise). They are **dropped**: `permits` holds only approvals with a `project_id`.
+- `PROJECT_TYPE` is a category (~25 values), not ministerial/discretionary. `project_kind` is derived: `'Discretionary Project'` → discretionary, else ministerial. `processing_code` 'undefined' → NULL.
+- **One project = many approvals.** ADU unit counts sit only on the main building permit (Combination Building Permit / Building Permit / some discretionary types). The plumbing, mechanical, electrical and fire sub-permits share the project's scope text. Big projects can have 30+ ADU building permits, so report `n_adu_projects` alongside approval counts.
+- `is_adu` uses `adu_confidence`: high = ADU/JADU count > 0; medium = BC code 4333 + ADU text in the approval's *own* scope on an eligible type; low = text-only or BC-only (audited as mostly false positives, **not counted**). `adu_match_reason` lists the signals that fired. There is no structured detached/attached field: `scope_mentions_detached` is a text heuristic.
+- No "denied" status exists. `status_group`: issued (has issue date) / stalled_or_expired (dead status without issue, or not issued more than `STALLED_DAYS` after project create, measured to `data_as_of`) / in_progress.
+- `days_to_issue` = approval issue − project create; NULL when the issue date precedes the create date (877 rows). Raw data reaches back to 2002 via the issued/closed files. Default analysis is the 2024+ cohort (`NOT pre_2024_cohort`). Comparing medians across create-year cohorts is distorted by right-censoring: recent cohorts only include the permits that were issued fast.
+- Coordinates: longitudes missing their minus sign are flipped (`coord_status='fixed_sign'`); out-of-bounds/missing → `geom` NULL (kept for stats). Zone join: point-in-polygon (smallest polygon wins), else nearest zone within ~50 m (street right-of-way is unzoned) → `zone_join_method`. About 1.4k stay unjoined (Port tidelands, outside city zoning).
+- `zone_family` = alphabetic prefix of the zone code (RS, RM, CC, … plus planned districts like CVPD, LJPD).
+
+## Conventions from the spec
+
+- All API SQL parameterized; DuckDB opened read-only by the API.
+- Prompts live in versioned files (`api/chat/prompts/filter_v1.md`, `answer_v1.md`); log every chat turn (incl. prompt version, model, fallback used, latency, tokens) to `chat_logs/*.jsonl`.
+- Chat answers must flag small samples (n < 20) and must not invent delay reasons (no plan-review comment data yet).
+- Future sources (County permits, HCD APR, overlays, cycle issues) should slot in as new pipeline steps/tables. Don't hard-code around their absence.
+- If the data contradicts an assumption, stop and tell the user rather than silently working around it.
+- `data/`, `.env`, `*.duckdb`, chat logs are gitignored. The root-level CSV/GeoJSON files are the user's own manual downloads. Leave them alone (the pipeline uses `data/raw/`).
