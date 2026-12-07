@@ -1,16 +1,21 @@
 """FastAPI app: permits, zoning and stats over data/permits.duckdb (read-only)."""
 
 import json
+from functools import lru_cache
 from typing import Annotated
 
 import duckdb
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
 
+from api.chat.config import ChatConfig
+from api.chat.places import make_geocoder
+from api.chat.service import ChatLogger, ChatService
 from api.db import get_cursor, rows
 from api.filters import PermitFilters, where_clause
 from api.stats import compute_stats
-from pipeline.build import ZONE_NEAREST_MAX_DEG
+from api.zones import find_zone
 
 MAX_PERMITS = 5000
 
@@ -114,20 +119,9 @@ def zone_at(
     lat: Annotated[float, Query(ge=32.0, le=34.0)],
     lng: Annotated[float, Query(ge=-118.0, le=-116.0)],
 ) -> dict:
-    # Same rule as the pipeline join: containing polygon (smallest), else nearest within ~50 m.
-    recs = rows(
-        cur,
-        """SELECT zone_code, zone_family,
-                  CASE WHEN ST_Intersects(geom, ST_Point(?, ?)) THEN 'contains' ELSE 'nearest' END AS match
-           FROM zoning
-           WHERE ST_DWithin(geom, ST_Point(?, ?), ?)
-           ORDER BY ST_Intersects(geom, ST_Point(?, ?)) DESC, ST_Distance(geom, ST_Point(?, ?)), area_deg2
-           LIMIT 1""",
-        [lng, lat, lng, lat, ZONE_NEAREST_MAX_DEG, lng, lat, lng, lat],
-    )
-    if not recs:
+    zone = find_zone(cur, lng, lat)
+    if zone is None:
         raise HTTPException(404, "no zoning at this location (outside City zoning, e.g. Port tidelands)")
-    zone = recs[0]
     return {
         **zone,
         "stats": compute_stats(cur, PermitFilters(zone_code=[zone["zone_code"]])),
@@ -164,3 +158,25 @@ def filter_options(cur: Cursor) -> dict:
         "date_range": {"min": lo, "max": hi},
         "data_as_of": as_of,
     }
+
+
+# ---- chat ------------------------------------------------------------------
+
+
+class ChatRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=1000)
+    current_filters: dict | None = None
+
+
+@lru_cache(maxsize=1)
+def get_chat_service() -> ChatService:
+    """Built on first use (importing LiteLLM is slow). Tests override this."""
+    from api.chat.llm import RouterClient
+
+    cfg = ChatConfig()
+    return ChatService(RouterClient(cfg), make_geocoder(cfg.geocoder), ChatLogger(cfg.log_dir))
+
+
+@app.post("/chat")
+def chat(req: ChatRequest, cur: Cursor, service: Annotated[ChatService, Depends(get_chat_service)]) -> dict:
+    return service.handle(cur, req.message, req.current_filters)

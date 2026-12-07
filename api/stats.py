@@ -39,3 +39,46 @@ def compute_stats(cur: duckdb.DuckDBPyConnection, f: PermitFilters) -> dict:
         "small_sample_threshold": SMALL_SAMPLE,
         "data_as_of": as_of,
     }
+
+
+# Chat comparisons: per-project metrics for each group.
+GROUP_COLUMNS = {
+    "zone_family": "zone_family",
+    "zone_code": "zone_code",
+    "year": "create_year",
+    "approval_type": "approval_type",
+    "processing_code": "processing_code",
+    "project_kind": "project_kind",
+}
+RANK_SQL = {
+    "n": "n",
+    "n_stalled": "n_stalled",
+    "pct_stalled": "pct_stalled",
+    "median_days_to_issue": "median_days_to_issue",
+}
+
+
+def compute_grouped_stats(
+    cur: duckdb.DuckDBPyConnection, f: PermitFilters, group_by: str, rank_by: str = "n", limit: int = 15
+) -> dict:
+    """Per-project metrics for each value of `group_by`, best `rank_by` first.
+    Rate rankings (pct_stalled, median) skip groups below the small-sample size,
+    so a 1-project zone can't top the list at 100%."""
+    col = GROUP_COLUMNS[group_by]  # whitelisted: never user text
+    order = RANK_SQL[rank_by]
+    where, params = where_clause(f)
+    filtered = f"(SELECT * FROM permits {where})"
+    min_n = SMALL_SAMPLE if rank_by in ("pct_stalled", "median_days_to_issue") else 1
+    groups = rows(
+        cur,
+        f"""SELECT {col} AS "group", {metrics()},
+                   count(*) FILTER (WHERE status_group = 'stalled_or_expired') AS n_stalled
+            FROM ({project_rollup(filtered, (col,))}) r
+            WHERE {col} IS NOT NULL
+            GROUP BY 1 HAVING count(*) >= ?
+            ORDER BY {order} DESC NULLS LAST, n DESC LIMIT ?""",
+        [*params, min_n, limit],
+    )
+    for g in groups:
+        g["small_sample"] = g["n"] < SMALL_SAMPLE
+    return {"group_by": group_by, "rank_by": rank_by, "min_projects": min_n, "groups": [_clean(g) for g in groups]}
