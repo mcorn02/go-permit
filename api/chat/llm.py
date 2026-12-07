@@ -67,7 +67,8 @@ class RouterClient:
 
     def complete(self, messages: list[dict], *, max_tokens: int = 800) -> LLMResult:
         t0 = time.perf_counter()
-        resp = self.router.completion(model=PRIMARY, messages=messages, max_tokens=max_tokens, temperature=0)
+        # No temperature: some models (e.g. Claude Haiku 5.5) only accept their default.
+        resp = self.router.completion(model=PRIMARY, messages=messages, max_tokens=max_tokens)
         latency = int((time.perf_counter() - t0) * 1000)
         returned = str(getattr(resp, "model", "") or "")
         fallback_used = not _model_matches(self.cfg.primary_model, returned)
