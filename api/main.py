@@ -17,7 +17,7 @@ MAX_PERMITS = 5000
 app = FastAPI(title="San Diego Permit Map API", version="0.1.0")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+    allow_origin_regex=r"http://(localhost|127\.0\.0\.1)(:\d+)?",  # local only, any dev port
     allow_methods=["GET", "POST"],
     allow_headers=["*"],
 )
@@ -66,7 +66,7 @@ def list_permits(
     recs = rows(
         cur,
         f"""SELECT {", ".join(POINT_PROPS)}, lng, lat FROM permits {where}
-            ORDER BY approval_create_date DESC, approval_id LIMIT ?""",
+            ORDER BY hash(approval_id) LIMIT ?  -- stable pseudo-random sample, so a truncated view stays representative""",
         [*params, MAX_PERMITS],
     )
     features = [
