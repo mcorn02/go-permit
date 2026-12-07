@@ -30,6 +30,8 @@ class PermitFilters(BaseModel):
     status_group: list[StatusGroup] = []
     zone_code: list[str] = []
     zone_family: list[str] = []
+    neighborhood: list[str] = []
+    community: list[str] = Field([], description="community planning area")
     date_field: DateField = "approval_create_date"
     date_from: date | None = None
     date_to: date | None = None
@@ -84,6 +86,8 @@ def where_clause(f: PermitFilters, alias: str = "") -> tuple[str, list]:
     in_list("status_group", f.status_group)
     in_list("zone_code", f.zone_code)
     in_list("zone_family", f.zone_family)
+    in_list("neighborhood", f.neighborhood)
+    in_list("community", f.community)
     if f.is_adu is not None:
         conds.append(f"{c}is_adu = ?")
         params.append(f.is_adu)

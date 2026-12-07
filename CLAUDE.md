@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 San Diego Permit Map MVP: a map + filters + chat over City of San Diego open data (development permit approvals 2024–2026 + base zoning), focused on ADUs. Local only, no auth/deploy.
 
-Stack: `pipeline/` (Python + DuckDB spatial) → `data/permits.duckdb` → `api/` (FastAPI, opens DuckDB read-only) → `web/` (Next.js App Router + MapLibre + Tailwind). Chat goes through LiteLLM `Router` (Claude Haiku primary, Gemini Flash fallback; models/keys from env). The LLM only turns questions into a Pydantic `FilterSpec`; answers are written from query results, never from model memory. `api/` and `web/` are not built yet. The build order is data → pipeline → API → map → chat → smoke test, and the user wants to review each step before the next.
+Stack: `pipeline/` (Python + DuckDB spatial) → `data/permits.duckdb` → `api/` (FastAPI, opens DuckDB read-only) → `web/` (Next.js App Router + MapLibre + Tailwind). Chat goes through LiteLLM `Router` (Claude Haiku primary, Gemini Flash fallback; models/keys from env). The LLM only turns questions into a Pydantic `FilterSpec`; answers are written from query results, never from model memory. Build order: data → pipeline → API → map → chat → smoke test. The user reviews each step before the next.
 
 ## Version control, CI and checkpoints (applies to the main agent AND every subagent)
 
@@ -23,10 +23,12 @@ Claude owns this repo (`github.com/mcorn02/go-permit`) and maintains its version
 make setup          # uv venv (.venv, Python 3.11) + install requirements*.txt
 make data           # download raw files if missing, then build data/permits.duckdb (~20s)
 make data-refresh   # force re-download, then rebuild
-make api            # uvicorn api.main:app --reload on :8000 (needs data/permits.duckdb)
+make api            # uvicorn on 127.0.0.1:$API_PORT (default 8000) with reload; needs data/permits.duckdb
+make web / dev      # Next.js dev server on :3000 / API + web together (make dev API_PORT=8010 to move the API)
 make lint / fmt     # ruff check + format check / auto-fix
 make test           # pytest on the synthetic fixture (never touches data/)
-make check          # lint + test, i.e. what CI runs
+make web-check      # eslint + next typegen/tsc + vitest + next build
+make check          # everything CI runs
 .venv/bin/python -m pytest tests/test_api.py::test_stats_counts_projects_once -q   # single test
 ```
 
@@ -36,13 +38,17 @@ Ad-hoc inspection: `.venv/bin/python -c "import duckdb; c=duckdb.connect('data/p
 
 ## Architecture
 
-- `pipeline/sources.py`: all URLs and paths. The download URLs came from the dataset pages (seshat.datasd.org for approvals, geo.sandag.org for zoning). Don't guess new ones; resolve them from https://data.sandiego.gov/datasets/development-permits/ and /gis-zoning/.
+- `pipeline/sources.py`: all URLs and paths. The download URLs came from the dataset pages (seshat.datasd.org for approvals and neighborhoods, geo.sandag.org for zoning and community plans). Don't guess new ones; resolve them from the data.sandiego.gov dataset pages listed in its docstring.
 - `pipeline/build.py`: linear script with tunable constants at the top (`STALLED_DAYS`, `COHORT_START_YEAR`, `ADU_ELIGIBLE_TYPES`, `ADU_COUNTED_CONFIDENCE`, `ZONE_NEAREST_MAX_DEG`, coordinate bbox). Steps: `load_raw` → `dedupe` → `build_permits` → `build_zoning` → `join_zones` → `build_aggregates` → `quality_report`. Builds into a temp file and atomically swaps it in. Outputs: `permits` (one row per approval), `zoning` (`geom` + `geom_simple`), and `agg_by_{zone_code,zone_family,approval_type,year}` (2024+ cohort; `appr_*` and `proj_*` columns).
 - `pipeline/rollup.py`: **single source of truth for stats SQL**, used by both the pipeline views and the API. `metrics()` gives the aggregate expressions; `project_rollup()` collapses filtered approvals to one row per project.
 - `api/filters.py`: the `PermitFilters` Pydantic model (query params for `/permits` and `/stats`, and the base for the chat `FilterSpec`). `where_clause()` turns it into parameterized SQL. It defaults to the 2024+ cohort (`include_pre_2024=false`) and rejects unknown params (`extra="forbid"` → 422).
 - `api/stats.py`: `compute_stats()` returns `approvals`, `projects`, `by_year` (both levels) and `small_sample` (projects < 20). `/zone-at` and (later) chat reuse it.
 - `api/main.py`: routes. `/permits` is capped at `MAX_PERMITS` (5000), returns `total` and `truncated`, and sends slim point properties. The popup fetches `/permits/{id}` for the full record. `/zone-at` mirrors the pipeline's join rule (contains, else nearest within ~50 m).
 - `tests/fixture_data.py`: a synthetic raw dataset (real 54-col header, two square zones). Each row pins one rule, and comments say which. Expected values in the tests are derived by hand from these rows.
+
+- `api/chat/`: `POST /chat`. `service.py` runs one turn: filter LLM → `parse_spec` (retry once with the validation error) → `places.resolve_place` (name matched against the City's neighborhood/community polygons via `api/locations.match_area`, else a geocoded address mapped to its zone, neighborhood and community) → `compute_stats` / `compute_grouped_stats` → answer LLM given only those numbers → JSONL log in `chat_logs/`. `llm.py` holds the LiteLLM Router (primary/fallback from env, no retries on auth/bad-request so failover is immediate). The rest of the code only sees the `LLMClient` protocol, and tests pass a fake. Prompts are versioned files under `api/chat/prompts/`: add a new `*_vN.md` rather than editing a prompt the logs already reference. `build_answer_context` shapes what the answer model sees (scope text, totals vs creation-year rows, shares dropped under a status filter, place names); each log entry's `unverified_numbers` lists answer figures not found in that context.
+- `api/locations.py`: point → zone (`find_zone`) and named areas (`find_areas`), place name → areas (`match_area`, with a few nicknames), and plain-English zone labels (`ZONE_FAMILY_LABELS`). Users don't read zone codes: anywhere a zone is shown or said, pair it with its label and neighborhood.
+- `web/` (Next.js 16 App Router, MapLibre 6, Tailwind 4): `App.tsx` owns the single `Filters` state shared by the filter panel, stats card, map and chat (chips are derived from it, so they always agree). Read `web/AGENTS.md`: this Next version differs from training data, and its docs are in `web/node_modules/next/dist/docs/`.
 
 **Stats are always reported per approval AND per project.** One project can have dozens of ADU building permits, so approval counts overweight big projects. Project rollup: issued if any matching approval issued; else in_progress if any in progress; else stalled_or_expired. `days_to_issue` = time to the project's *first* issued approval. Prefer project numbers in UI and chat copy.
 
@@ -57,7 +63,17 @@ Ad-hoc inspection: `.venv/bin/python -c "import duckdb; c=duckdb.connect('data/p
 - No "denied" status exists. `status_group`: issued (has issue date) / stalled_or_expired (dead status without issue, or not issued more than `STALLED_DAYS` after project create, measured to `data_as_of`) / in_progress.
 - `days_to_issue` = approval issue − project create; NULL when the issue date precedes the create date (877 rows). Raw data reaches back to 2002 via the issued/closed files. Default analysis is the 2024+ cohort (`NOT pre_2024_cohort`). Comparing medians across create-year cohorts is distorted by right-censoring: recent cohorts only include the permits that were issued fast.
 - Coordinates: longitudes missing their minus sign are flipped (`coord_status='fixed_sign'`); out-of-bounds/missing → `geom` NULL (kept for stats). Zone join: point-in-polygon (smallest polygon wins), else nearest zone within ~50 m (street right-of-way is unzoned) → `zone_join_method`. About 1.4k stay unjoined (Port tidelands, outside city zoning).
+- Named places: `neighborhood` (City police-neighborhood polygons, everyday names like "University City") and `community` (community planning areas, e.g. "University"). Same join rule as zones; ~99.8% of located permits get both. Display names are title-cased from upper-case source names (`area_display_name`; "MID-CITY:CITY HEIGHTS" → "City Heights (Mid-City)"). The two GeoJSONs tag lon/lat with different CRS ids, so `build_areas` drops the tag.
+- Questions filtered by issue date ("issued in 2025") include projects created before 2024 (`include_pre_2024` forced on in chat): the population is defined by when permits were issued.
 - `zone_family` = alphabetic prefix of the zone code (RS, RM, CC, … plus planned districts like CVPD, LJPD).
+
+## Gotchas found the hard way
+
+- MapLibre 6 must load through `next/dynamic({ ssr: false })`. Its worker is located via `import.meta.url`, which breaks once bundled, so `web/scripts/copy-maplibre-worker.mjs` (postinstall) copies it to `public/` and `MapView` calls `setWorkerUrl`.
+- `tsc` needs Next's generated route types (`LayoutProps`): `npm run typecheck` runs `next typegen` first. CI has no `.next/`.
+- The user runs an unrelated `python -m http.server 8000` on `*:8000` (IPv6, dual-stack). The web client targets `127.0.0.1:8000` explicitly. When uvicorn isn't up, those requests hit that server and return HTML 404s. Don't kill it.
+- Claude Haiku 5.5 rejects `temperature=0`, so chat calls don't set temperature.
+- Headless Chrome `--virtual-time-budget` screenshots never show MapLibre's GeoJSON layers (worker work doesn't advance), so verify UI with real-time waits (CDP).
 
 ## Conventions from the spec
 

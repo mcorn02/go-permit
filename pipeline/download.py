@@ -1,4 +1,4 @@
-"""Download raw approvals CSVs + zoning GeoJSON into data/raw/.
+"""Download raw approvals CSVs + zoning, community and neighborhood GeoJSON into data/raw/.
 
 Skips files that already exist unless --refresh is passed.
 """

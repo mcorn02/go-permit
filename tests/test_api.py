@@ -61,6 +61,8 @@ def test_permits_truncation(client, monkeypatch):
     monkeypatch.setattr(api.main, "MAX_PERMITS", 2)
     fc = client.get("/permits").json()
     assert len(fc["features"]) == 2 and fc["truncated"] is True and fc["total"] > 2
+    # Hash-ordered sample: identical across requests, so points don't reshuffle on every pan.
+    assert ids(client.get("/permits").json()) == ids(fc)
 
 
 def test_permits_validation(client):
@@ -120,3 +122,17 @@ def test_filter_options(client):
     assert {"RS", "RM"} <= set(o["zone_family"])
     assert "Combination Building Permit" in o["approval_type"]
     assert o["status_group"] == ["issued", "in_progress", "stalled_or_expired"]
+
+
+def test_area_filters_and_zone_at_names_the_place(client):
+    assert ids(client.get("/permits", params={"neighborhood": "Teralta West"}).json()) >= {"PMT-7"}
+    assert "PMT-1" not in ids(client.get("/permits", params={"community": "City Heights (Mid-City)"}).json())
+    z = client.get("/zone-at", params={"lat": 32.75, "lng": -117.15}).json()
+    assert (z["zone_code"], z["zone_label"], z["neighborhood"], z["community"]) == (
+        "RS-1-7",
+        "single-family residential",
+        "University City",
+        "University",
+    )
+    opts = client.get("/filters/options").json()
+    assert opts["neighborhood"] == ["Teralta West", "University City"]

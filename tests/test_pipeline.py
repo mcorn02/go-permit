@@ -84,6 +84,22 @@ def test_zone_join(permit):
     assert permit("PMT-4")["zone_code"] == "RS-1-7"
 
 
+def test_area_join(permit):
+    # Same rule as zones: inside, else nearest within ~50 m, else NULL.
+    assert (permit("PMT-1")["neighborhood"], permit("PMT-1")["community"]) == ("University City", "University")
+    assert permit("PMT-7")["community"] == "City Heights (Mid-City)"  # "MID-CITY:CITY HEIGHTS" display name
+    assert permit("PMT-11")["neighborhood"] == "University City"  # 30 m outside the square -> nearest
+    assert permit("PMT-12")["neighborhood"] is None and permit("PMT-10")["community"] is None
+
+
+def test_area_display_names():
+    from pipeline.build import area_display_name
+
+    assert area_display_name("MID-CITY:KENSINGTON-TALMADGE") == "Kensington-Talmadge (Mid-City)"
+    assert area_display_name("ROSEVILLE / FLEET RIDGE") == "Roseville / Fleet Ridge"
+    assert area_display_name("RESERVE AREA-Not a community plan") == "Reserve Area"
+
+
 def test_aggregate_views_count_projects_once(con):
     row = con.execute(
         "SELECT n_adu_approvals, n_adu_projects, appr_n, proj_n FROM agg_by_zone_code WHERE zone_code = 'RS-1-7'"

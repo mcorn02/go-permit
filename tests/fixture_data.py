@@ -1,9 +1,9 @@
 """Tiny synthetic raw dataset with the real CSV header, one row per rule we
 want to pin down. Latest date in the data (=> data_as_of) is 2026-12-01.
 
-Zones (simple squares):
-  RS-1-7  lng -117.20..-117.10, lat 32.70..32.80
-  RM-1-1  lng -117.10..-117.00, lat 32.70..32.80
+Zones (simple squares), with the same squares as named areas:
+  RS-1-7  lng -117.20..-117.10, lat 32.70..32.80  University City (University)
+  RM-1-1  lng -117.10..-117.00, lat 32.70..32.80  Teralta West (City Heights (Mid-City))
 """
 
 import csv
@@ -237,3 +237,38 @@ def write_raw(raw_dir: Path) -> None:
             w.writeheader()
             w.writerows(recs)
     (raw_dir / "Zoning_Base_SD.geojson").write_text(json.dumps(ZONING))
+    write_areas(raw_dir)
+
+
+def _area(props: dict, lng0, lat0, lng1, lat1):
+    return {
+        "type": "Feature",
+        "properties": props,
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [[[lng0, lat0], [lng1, lat0], [lng1, lat1], [lng0, lat1], [lng0, lat0]]],
+        },
+    }
+
+
+# Areas cover the same squares as the zones, with the real upper-case names
+# (display names are title-cased by the pipeline; "MID-CITY:" becomes a suffix).
+COMMUNITIES = {
+    "type": "FeatureCollection",
+    "features": [
+        _area({"CPCODE": 1, "CPNAME": "UNIVERSITY"}, -117.20, 32.70, -117.10, 32.80),
+        _area({"CPCODE": 2, "CPNAME": "MID-CITY:CITY HEIGHTS"}, -117.10, 32.70, -117.00, 32.80),
+    ],
+}
+NEIGHBORHOODS = {
+    "type": "FeatureCollection",
+    "features": [
+        _area({"objectid": 1, "name": "UNIVERSITY CITY"}, -117.20, 32.70, -117.10, 32.80),
+        _area({"objectid": 2, "name": "TERALTA WEST"}, -117.10, 32.70, -117.00, 32.80),
+    ],
+}
+
+
+def write_areas(raw_dir: Path) -> None:
+    (raw_dir / "Community_Plan_SD.geojson").write_text(json.dumps(COMMUNITIES))
+    (raw_dir / "pd_neighborhoods_datasd.geojson").write_text(json.dumps(NEIGHBORHOODS))

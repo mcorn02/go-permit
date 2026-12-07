@@ -38,8 +38,15 @@ export interface PermitsMeta {
   error: string | null;
 }
 
+export interface MapFocus {
+  bbox: BBox;
+  point: [number, number] | null; // geocoded address, gets a marker
+  key: number; // changes on every chat answer so the same place re-focuses
+}
+
 interface Props {
   filters: Filters;
+  focus: MapFocus | null;
   showZoning: boolean;
   onPermitsMeta: (m: PermitsMeta) => void;
   onBoundsChange: (bbox: BBox) => void;
@@ -55,7 +62,7 @@ function errorText(e: unknown): string {
   return "Could not reach the API. Is it running (make api)?";
 }
 
-export default function MapView({ filters, showZoning, onPermitsMeta, onBoundsChange }: Props) {
+export default function MapView({ filters, focus, showZoning, onPermitsMeta, onBoundsChange }: Props) {
   const containerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
   const readyRef = useRef(false);
@@ -300,6 +307,22 @@ export default function MapView({ filters, showZoning, onPermitsMeta, onBoundsCh
     if (readyRef.current) apply();
     else map.once("load", apply);
   }, [showZoning]);
+
+  const markerRef = useRef<maplibregl.Marker | null>(null);
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !focus) return;
+    const [a, b, c, d] = focus.bbox;
+    map.fitBounds(
+      [
+        [a, b],
+        [c, d],
+      ],
+      { padding: 60, maxZoom: 16, duration: 800 },
+    );
+    markerRef.current?.remove();
+    markerRef.current = focus.point ? new maplibregl.Marker({ color: "#111" }).setLngLat(focus.point).addTo(map) : null;
+  }, [focus]);
 
   return <div ref={containerRef} className="h-full w-full" />;
 }

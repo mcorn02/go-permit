@@ -47,6 +47,10 @@ export function PermitPopup({ p }: { p: PermitDetail }) {
             {fmtInt(p.adu_total ?? 0)} / {fmtInt(p.jadu_total ?? 0)}
           </Row>
         )}
+        <Row label="Neighborhood">
+          {p.neighborhood ?? "—"}
+          {p.community && p.community !== p.neighborhood && <span className="text-gray-500"> ({p.community})</span>}
+        </Row>
         <Row label="Zone">
           {p.zone_code ?? "—"}
           {p.zone_join_method === "nearest" && <span className="text-gray-500"> (nearest)</span>}
@@ -85,9 +89,15 @@ export function ZonePopup({ z }: { z: ZoneAt }) {
           {z.zone_code}
         </div>
         <div className="text-gray-500">
-          {group.label}
+          {z.zone_label ?? group.label}
           {z.match === "nearest" ? " · nearest zone" : ""}
         </div>
+        {z.neighborhood && (
+          <div className="text-gray-700">
+            {z.neighborhood}
+            {z.community && z.community !== z.neighborhood ? `, ${z.community} community` : ""}
+          </div>
+        )}
       </div>
       <MetricsLine label="All permits" m={z.stats.projects} />
       <MetricsLine label="ADUs" m={z.adu_stats.projects} />

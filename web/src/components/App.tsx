@@ -3,12 +3,21 @@
 import dynamic from "next/dynamic";
 import { useCallback, useEffect, useState } from "react";
 
-import { type BBox, DEFAULT_FILTERS, type FilterOptions, type Filters, getJSON } from "@/lib/api";
+import {
+  type BBox,
+  type ChatResponse,
+  DEFAULT_FILTERS,
+  type FilterOptions,
+  type Filters,
+  getJSON,
+  specToFilters,
+} from "@/lib/api";
 import { PLANNED_DISTRICT, STATUS_COLORS, STATUS_LABELS, ZONE_GROUPS } from "@/lib/colors";
 import { fmtInt } from "@/lib/format";
 
+import ChatBar from "./ChatBar";
 import FilterPanel from "./FilterPanel";
-import type { PermitsMeta } from "./MapView";
+import type { MapFocus, PermitsMeta } from "./MapView";
 import StatsCard from "./StatsCard";
 
 // maplibre-gl reads `window` on import, so the map renders only in the browser.
@@ -23,6 +32,13 @@ export default function App() {
   const [showZoning, setShowZoning] = useState(false);
   const [bbox, setBbox] = useState<BBox | null>(null);
   const [meta, setMeta] = useState<PermitsMeta | null>(null);
+  const [focus, setFocus] = useState<MapFocus | null>(null);
+
+  // Chat and filter panel share one filter state, so they always agree.
+  const onChatResult = useCallback((res: ChatResponse) => {
+    setFilters(specToFilters(res.filter_spec));
+    if (res.map_focus) setFocus({ bbox: res.map_focus, point: res.place?.point ?? null, key: Date.now() });
+  }, []);
 
   useEffect(() => {
     getJSON<FilterOptions>("/filters/options")
@@ -45,7 +61,14 @@ export default function App() {
       </aside>
 
       <main className="relative flex-1">
-        <MapView filters={filters} showZoning={showZoning} onPermitsMeta={onPermitsMeta} onBoundsChange={onBoundsChange} />
+        <MapView
+          filters={filters}
+          focus={focus}
+          showZoning={showZoning}
+          onPermitsMeta={onPermitsMeta}
+          onBoundsChange={onBoundsChange}
+        />
+        <ChatBar filters={filters} onFilters={setFilters} onResult={onChatResult} />
 
         {/* Legend + layer toggle */}
         <div className="absolute top-3 left-3 w-56 space-y-2 rounded-lg bg-white/95 p-3 text-xs shadow">
